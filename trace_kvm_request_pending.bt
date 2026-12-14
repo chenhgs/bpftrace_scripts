@@ -1,0 +1,615 @@
+#!/usr/bin/env bpftrace
+/*
+ * trace_kvm_request_pending.bt
+ *
+ * 追踪一组 vcpu 线程在 KVM ARM64 主循环中:
+ *   1. arm.c:812-813 门控检查 (request_pending)
+ *   2. vmexit → vmentry gap 分析 (统计 on_cpu_while vs off_cpu)
+ *
+ * 用法:
+ *   bpftrace trace_kvm_request_pending.bt <tid_start> <tid_end> \
+ *       <epoch_ns_now> [sample_interval] [gap_threshold_us]
+ *
+ *   <tid_start>        = 起始 tid (含)
+ *   <tid_end>          = 结束 tid (含)
+ *   <epoch_ns_now>     = 当前 epoch 纳秒时间戳, date +%s%N
+ *   [sample_interval]  = 摘要打印间隔秒数 (默认 10)
+ *   [gap_threshold_us] = 异常 gap 阈值, 单位 us (默认 500000 = 500ms)
+ *                        如 100 = 100us, 1000 = 1ms, 500000 = 500ms
+ *
+ * 示例:
+ *   bpftrace trace_kvm_request_pending.bt 2080654 2080685 $(date +%s%N) \
+ *       10 200000
+ *
+ *   bpftrace trace_kvm_request_pending.bt 2080657 2080657 $(date +%s%N) \
+ *       10 100
+ *
+ *   bpftrace trace_kvm_request_pending.bt 2080657 2080657 $(date +%s%N)
+ *
+ * ====================================================================
+ * 打印策略: 正常情况下零打印, 极低开销
+ *
+ *   正常运行 (每秒数万次 while 循环):
+ *     - 所有探针只做最少 map 操作, 不调用 printf/time
+ *     - hist() 只记异常 gap, 不记正常 gap
+ *     - sched_switch 只在 gap 窗口内才累计
+ *
+ *   仅以下异常情况才打印:
+ *     - gap > 阈值: 打印时间点 + on/off-cpu 分解
+ *     - 门控失败 (GATING_FAIL): 打印 req 值
+ *     - req 在 A→B 窗口内被跨 CPU 修改: 打印变化
+ *     - 非 IRQ 退出 (trap): 打印 esr_ec/pc
+ *
+ *   Ctrl-C 时输出汇总统计
+ *
+ * ====================================================================
+ * vcpu->requests (u64) bit 定义:
+ *   bit 0:  KVM_REQ_TLB_FLUSH
+ *   bit 1:  KVM_REQ_MMU_RELOAD
+ *   bit 2:  KVM_REQ_PENDING_TIMER
+ *   bit 3:  KVM_REQ_UNHALT
+ *   bit 8:  KVM_REQ_SLEEP           (ARM64)
+ *   bit 9:  KVM_REQ_IRQ_PENDING     (ARM64)
+ *   bit 10: KVM_REQ_VCPU_RESET      (ARM64)
+ *
+ * vcpu->requests 偏移 = 48 (CONFIG_PREEMPT_NOTIFIERS=y, ARM64 64-bit)
+ *
+ * ====================================================================
+ * 类型策略 (bpftrace v0.10.0):
+ *   nsecs 返回 int64, map 读取返回 uint64。
+ *   用 (uint64)nsecs 将 nsecs 转为 uint64, 所有运算统一在 uint64 域。
+ *   整数字面量与 map 比较时也加 (uint64) cast。
+ * ============================================================ */
+
+/* ============================================================
+ * BEGIN
+ * ============================================================ */
+BEGIN
+{
+    @gap_th_ns = (uint64)500000000;
+    if ($5 > 0) {
+        @gap_th_ns = (uint64)$5 * (uint64)1000;
+    }
+    @base_epoch_ns = (uint64)$3;
+    @base_ns = (uint64)nsecs;
+    @abn_gap_total = (uint64)0;
+    @gfail_total = (uint64)0;
+    @tick = (uint64)0;
+    @sample_iv = (uint64)10;
+    if ($4 > 0) {
+        @sample_iv = (uint64)$4;
+    }
+    printf("trace_kvm_request_pending: tid %d..%d", $1, $2);
+    printf(" sample=%d s gap_th=%d us", $4, $5);
+    printf(" gap_th_ns=%d\n", @gap_th_ns);
+}
+
+/* ============================================================
+ * 主循环入口/出口 — 注册/清理 target
+ * kprobe 只在 ioctl 重新进入时触发, 大部分时间 vCPU
+ * 已在内部 while 循环中, 所以不能依赖 kprobe 设置 target。
+ * 改为在所有高频探针中直接用 tid 范围过滤。
+ * ============================================================ */
+kprobe:kvm_arch_vcpu_ioctl_run
+/ (tid >= $1 && tid <= $2) /
+{
+    @target[tid] = (uint64)1;
+    @run_enter[tid] = count();
+}
+
+kretprobe:kvm_arch_vcpu_ioctl_run
+/ (tid >= $1 && tid <= $2) /
+{
+    delete(@flush_req[tid]);
+    delete(@entered_guest[tid]);
+    delete(@exit_ts[tid]);
+    delete(@exit_ret[tid]);
+    delete(@exit_esr[tid]);
+    delete(@exit_pc[tid]);
+    delete(@gap_off[tid]);
+    delete(@gap_on[tid]);
+    delete(@gap_sw[tid]);
+    delete(@sw_out_ts[tid]);
+    delete(@on_cpu_start[tid]);
+    delete(@block_start[tid]);
+}
+
+/* ============================================================
+ * A: kvm_vgic_flush_hwstate (arm.c:778)
+ * ============================================================ */
+kprobe:kvm_vgic_flush_hwstate
+/ (tid >= $1 && tid <= $2) /
+{
+    @target[tid] = (uint64)1;
+    $vcpu = arg0;
+    @flush_req[tid] = *(uint64*)($vcpu + 48);
+    @entered_guest[tid] = (uint64)0;
+    @a_total[tid] = count();
+}
+
+/* ============================================================
+ * B: kvm_vgic_sync_hwstate
+ * 门控失败 (arm.c:819): 打印 + 记录 fail bit
+ * 正常退出 (arm.c:861): 1 次 map 操作 (exit_sync count)
+ * ============================================================ */
+kprobe:kvm_vgic_sync_hwstate
+/ (tid >= $1 && tid <= $2) /
+{
+    $vcpu = arg0;
+    $req  = *(uint64*)($vcpu + 48);
+    $prev = @flush_req[tid];
+    $entered = @entered_guest[tid];
+
+    if ($entered == (uint64)1) {
+        @b_exit_sync[tid] = count();
+    } else {
+        @b_gating_fail[tid] = count();
+        @gfail_total = @gfail_total + (uint64)1;
+
+        if ($req & (uint64)512)  { @fail_bit_irq_pending = count(); }
+        if ($req & (uint64)256)  { @fail_bit_sleep = count(); }
+        if ($req & (uint64)8)    { @fail_bit_unhalt = count(); }
+        if ($req & (uint64)4)    { @fail_bit_timer = count(); }
+        if ($req & (uint64)1)    { @fail_bit_tlb = count(); }
+        if ($req & (uint64)2)    { @fail_bit_mmu = count(); }
+        if ($req & (uint64)1024) { @fail_bit_reset = count(); }
+
+        /* 限频打印: 10s */
+        $now = (uint64)nsecs;
+        $last = @gfail_last_print[tid];
+        if ($now - $last > (uint64)10000000000) {
+            @gfail_last_print[tid] = $now;
+            @gfail_print_count[tid] = count();
+
+            $wall_ns = @base_epoch_ns + ($now - @base_ns);
+            $wall_us = $wall_ns / (uint64)1000;
+            $sec = $wall_us / (uint64)1000000;
+            $us = $wall_us % (uint64)1000000;
+            $hh = ($sec / (uint64)3600) % (uint64)24;
+            $mm = ($sec / (uint64)60) % (uint64)60;
+            $ss = $sec % (uint64)60;
+
+            if ($hh < (uint64)10) { printf("0"); }
+            printf("%d:", $hh);
+            if ($mm < (uint64)10) { printf("0"); }
+            printf("%d:", $mm);
+            if ($ss < (uint64)10) { printf("0"); }
+            printf("%d.", $ss);
+            if ($us < (uint64)100000) { printf("0"); }
+            if ($us < (uint64)10000) { printf("0"); }
+            if ($us < (uint64)1000) { printf("0"); }
+            if ($us < (uint64)100) { printf("0"); }
+            if ($us < (uint64)10) { printf("0"); }
+            printf("%d ", $us);
+
+            printf("vCPU %d GATING_FAIL req 0x%x", tid, $req);
+            if ($req & (uint64)1)        { printf(" TLB_FLUSH"); }
+            if ($req & (uint64)2)        { printf(" MMU_RELOAD"); }
+            if ($req & (uint64)4)        { printf(" PENDING_TIMER"); }
+            if ($req & (uint64)8)        { printf(" UNHALT"); }
+            if ($req & (uint64)256)      { printf(" SLEEP"); }
+            if ($req & (uint64)512)      { printf(" IRQ_PENDING"); }
+            if ($req & (uint64)1024)     { printf(" VCPU_RESET"); }
+            printf("\n");
+        }
+    }
+
+    /* req 变化才打印 (限频 10s) */
+    if ($req != $prev) {
+        @b_req_changed = count();
+        $now2 = (uint64)nsecs;
+        $last2 = @reqchg_last_print[tid];
+        if ($now2 - $last2 > (uint64)10000000000) {
+            @reqchg_last_print[tid] = $now2;
+
+            $wall_ns2 = @base_epoch_ns + ($now2 - @base_ns);
+            $wall_us2 = $wall_ns2 / (uint64)1000;
+            $sec2 = $wall_us2 / (uint64)1000000;
+            $us2 = $wall_us2 % (uint64)1000000;
+            $hh2 = ($sec2 / (uint64)3600) % (uint64)24;
+            $mm2 = ($sec2 / (uint64)60) % (uint64)60;
+            $ss2 = $sec2 % (uint64)60;
+
+            if ($hh2 < (uint64)10) { printf("0"); }
+            printf("%d:", $hh2);
+            if ($mm2 < (uint64)10) { printf("0"); }
+            printf("%d:", $mm2);
+            if ($ss2 < (uint64)10) { printf("0"); }
+            printf("%d.", $ss2);
+            if ($us2 < (uint64)100000) { printf("0"); }
+            if ($us2 < (uint64)10000) { printf("0"); }
+            if ($us2 < (uint64)1000) { printf("0"); }
+            if ($us2 < (uint64)100) { printf("0"); }
+            if ($us2 < (uint64)10) { printf("0"); }
+            printf("%d ", $us2);
+
+            printf("vCPU %d REQ_CHANGED 0x%x->0x%x\n", tid, $prev, $req);
+        }
+    }
+
+    delete(@flush_req[tid]);
+    delete(@entered_guest[tid]);
+}
+
+/* ============================================================
+ * C:ENTRY (kvm_entry) — 进入 Guest
+ * 正常: 2 次 map 操作 + gap 检查 (通常走快速路径)
+ * 异常: 打印时间点 + on/off-cpu 分解
+ * ============================================================ */
+tracepoint:kvm:kvm_entry
+/ (tid >= $1 && tid <= $2) /
+{
+    @entered_guest[tid] = (uint64)1;
+    @c_total[tid] = count();
+
+    /* ---- gap 分解分析 ---- */
+    $exit = @exit_ts[tid];
+    $exit_esr = @exit_esr[tid];
+    if ($exit > (uint64)0) {
+        $now = (uint64)nsecs;
+
+        $on_start = @on_cpu_start[tid];
+        if ($on_start > (uint64)0) {
+            @gap_on[tid] = @gap_on[tid] + ($now - $on_start);
+        }
+
+        $gap = $now - $exit;
+
+        /* 快速路径: gap 正常, 只清理 */
+        /* 跳过 WFI/WFE 退出 (esr_ec=1): guest 主动休眠, gap 大是正常的 */
+        if ($gap <= @gap_th_ns || $exit_esr == 1) {
+            delete(@exit_ts[tid]);
+            delete(@exit_ret[tid]);
+            delete(@exit_esr[tid]);
+            delete(@exit_pc[tid]);
+            delete(@gap_off[tid]);
+            delete(@gap_on[tid]);
+            delete(@gap_sw[tid]);
+            delete(@sw_out_ts[tid]);
+            delete(@on_cpu_start[tid]);
+        } else {
+            /* 异常 gap: 记录 + 打印 */
+            $off = @gap_off[tid];
+            $on = @gap_on[tid];
+            $sw = @gap_sw[tid];
+
+            @abn_gap_us[tid] = hist($gap / (uint64)1000);
+            @abn_off_us[tid] = hist($off / (uint64)1000);
+            @abn_on_us[tid] = hist($on / (uint64)1000);
+            @abn_sw[tid] = hist($sw);
+            @abn_count[tid] = count();
+            @abn_gap_total = @abn_gap_total + (uint64)1;
+
+            /* 计算墙上时钟 */
+            $wall_ns = @base_epoch_ns + ($now - @base_ns);
+            $wall_us = $wall_ns / (uint64)1000;
+            $sec = $wall_us / (uint64)1000000;
+            $us = $wall_us % (uint64)1000000;
+            $hh = ($sec / (uint64)3600) % (uint64)24;
+            $mm = ($sec / (uint64)60) % (uint64)60;
+            $ss = $sec % (uint64)60;
+
+            if ($hh < (uint64)10) { printf("0"); }
+            printf("%d:", $hh);
+            if ($mm < (uint64)10) { printf("0"); }
+            printf("%d:", $mm);
+            if ($ss < (uint64)10) { printf("0"); }
+            printf("%d.", $ss);
+            if ($us < (uint64)100000) { printf("0"); }
+            if ($us < (uint64)10000) { printf("0"); }
+            if ($us < (uint64)1000) { printf("0"); }
+            if ($us < (uint64)100) { printf("0"); }
+            if ($us < (uint64)10) { printf("0"); }
+            printf("%d ", $us);
+
+            printf("vCPU %d gap %d us ret=%d esr 0x%x pc 0x%x\n",
+                   tid, $gap / (uint64)1000, @exit_ret[tid], @exit_esr[tid], @exit_pc[tid]);
+            printf("  on_cpu_while=%d us off_cpu=%d us",
+                   $on / (uint64)1000, $off / (uint64)1000);
+            printf(" switches=%d on_pct=%d\n",
+                   $sw, $on * (uint64)100 / $gap);
+
+            delete(@exit_ts[tid]);
+            delete(@exit_ret[tid]);
+            delete(@exit_esr[tid]);
+            delete(@exit_pc[tid]);
+            delete(@gap_off[tid]);
+            delete(@gap_on[tid]);
+            delete(@gap_sw[tid]);
+            delete(@sw_out_ts[tid]);
+            delete(@on_cpu_start[tid]);
+        }
+    }
+}
+
+/* ============================================================
+ * D:EXIT (kvm_exit) — 从 Guest 退出
+ * 正常: 1 次 count + gap 起始记录
+ * 非 IRQ 退出: 打印
+ * ============================================================ */
+tracepoint:kvm:kvm_exit
+/ (tid >= $1 && tid <= $2) /
+{
+    @d_total[tid] = count();
+
+    /* gap 分析: 记录退出时间 */
+    $now = (uint64)nsecs;
+    @exit_ts[tid] = $now;
+    @exit_ret[tid] = args->ret;
+    @exit_esr[tid] = args->esr_ec;
+    @exit_pc[tid] = args->vcpu_pc;
+    @gap_off[tid] = (uint64)0;
+    @gap_on[tid] = (uint64)0;
+    @gap_sw[tid] = (uint64)0;
+    @on_cpu_start[tid] = $now;
+
+    /* 非 IRQ 退出 (trap) 才打印, 限频 10s */
+    if (args->esr_ec != 0) {
+        $last3 = @trap_last_print[tid];
+        if ($now - $last3 > (uint64)10000000000) {
+            @trap_last_print[tid] = $now;
+
+            $wall_ns3 = @base_epoch_ns + ($now - @base_ns);
+            $wall_us3 = $wall_ns3 / (uint64)1000;
+            $sec3 = $wall_us3 / (uint64)1000000;
+            $us3 = $wall_us3 % (uint64)1000000;
+            $hh3 = ($sec3 / (uint64)3600) % (uint64)24;
+            $mm3 = ($sec3 / (uint64)60) % (uint64)60;
+            $ss3 = $sec3 % (uint64)60;
+
+            if ($hh3 < (uint64)10) { printf("0"); }
+            printf("%d:", $hh3);
+            if ($mm3 < (uint64)10) { printf("0"); }
+            printf("%d:", $mm3);
+            if ($ss3 < (uint64)10) { printf("0"); }
+            printf("%d.", $ss3);
+            if ($us3 < (uint64)100000) { printf("0"); }
+            if ($us3 < (uint64)10000) { printf("0"); }
+            if ($us3 < (uint64)1000) { printf("0"); }
+            if ($us3 < (uint64)100) { printf("0"); }
+            if ($us3 < (uint64)10) { printf("0"); }
+            printf("%d ", $us3);
+
+            printf("vCPU %d TRAP_EXIT ret=%d esr 0x%x pc 0x%x\n",
+                   tid, args->ret, args->esr_ec, args->vcpu_pc);
+        }
+    }
+}
+
+/* ============================================================
+ * sched_switch — 统计 on/off-cpu (只在 gap 窗口内)
+ * ============================================================ */
+
+/* 线程被切出: 累计 on-cpu 片段 */
+tracepoint:sched:sched_switch
+/ @target[args->prev_pid] && @exit_ts[args->prev_pid] /
+{
+    $pid = args->prev_pid;
+    $now = (uint64)nsecs;
+    $on_start = @on_cpu_start[$pid];
+    if ($on_start > (uint64)0) {
+        @gap_on[$pid] = @gap_on[$pid] + ($now - $on_start);
+    }
+    @sw_out_ts[$pid] = $now;
+    delete(@on_cpu_start[$pid]);
+}
+
+/* 线程被切入: 累计 off-cpu, 开始新 on-cpu 片段 */
+tracepoint:sched:sched_switch
+/ @target[args->next_pid] && @sw_out_ts[args->next_pid] /
+{
+    $pid = args->next_pid;
+    $now = (uint64)nsecs;
+    @gap_off[$pid] = @gap_off[$pid] + ($now - @sw_out_ts[$pid]);
+    @gap_sw[$pid] = @gap_sw[$pid] + (uint64)1;
+    delete(@sw_out_ts[$pid]);
+    @on_cpu_start[$pid] = $now;
+}
+
+/* ============================================================
+ * LOAD/PUT — 低频, 只计数
+ * ============================================================ */
+kprobe:kvm_arch_vcpu_load
+/ (tid >= $1 && tid <= $2) /
+{
+    @load_total[tid] = count();
+}
+
+kprobe:kvm_arch_vcpu_put
+/ (tid >= $1 && tid <= $2) /
+{
+    @put_total[tid] = count();
+}
+
+/* ============================================================
+ * WFI 阻塞路径 — 低频, 只计数 + duration hist
+ * ============================================================ */
+kprobe:kvm_vcpu_block
+/ (tid >= $1 && tid <= $2) /
+{
+    @block_total[tid] = count();
+    @block_start[tid] = (uint64)nsecs;
+}
+
+kretprobe:kvm_vcpu_block
+/ (tid >= $1 && tid <= $2) /
+{
+    $start = @block_start[tid];
+    if ($start > (uint64)0) {
+        @block_dur_ns[tid] = hist((uint64)nsecs - $start);
+    }
+    delete(@block_start[tid]);
+}
+
+/* ============================================================
+ * 周期性摘要 — 打印基本计数器, 异常时附加详情
+ * ============================================================ */
+interval:s:1
+{
+    @tick = @tick + (uint64)1;
+    if (@tick >= @sample_iv) {
+        @tick = (uint64)0;
+
+        printf("\n--- ");
+        time("%H:%M:%S ");
+        printf(" SUMMARY ---\n");
+
+        printf("[D:EXIT per tid]\n");
+        print(@d_total);
+        printf("[C:ENTRY per tid]\n");
+        print(@c_total);
+        printf("[A:flush per tid]\n");
+        print(@a_total);
+        printf("[B:gating_fail per tid]\n");
+        print(@b_gating_fail);
+        printf("[B:exit_sync per tid]\n");
+        print(@b_exit_sync);
+        printf("[run_enter per tid]\n");
+        print(@run_enter);
+
+        if (@abn_gap_total > (uint64)0) {
+            printf("[ABNORMAL_GAP count per tid]\n");
+            print(@abn_count);
+        }
+        printf("\n");
+    }
+}
+
+/* ============================================================
+ * END: Ctrl-C 汇总
+ * ============================================================ */
+END
+{
+    printf("\n");
+    printf("============================================================\n");
+    printf(" KVM vcpu gating summary (tid %d..%d)\n", $1, $2);
+    printf("============================================================\n");
+    printf("\n");
+
+    printf("--- A:flush per tid ---\n");
+    print(@a_total);
+    printf("\n");
+
+    printf("--- B:gating_fail per tid ---\n");
+    print(@b_gating_fail);
+    printf("\n");
+
+    printf("--- B:gating_fail PRINT count per tid (rate-limited 10s) ---\n");
+    print(@gfail_print_count);
+    printf("\n");
+
+    printf("--- B:exit_sync per tid ---\n");
+    print(@b_exit_sync);
+    printf("\n");
+
+    printf("--- C:ENTRY per tid ---\n");
+    print(@c_total);
+    printf("\n");
+
+    printf("--- D:EXIT per tid ---\n");
+    print(@d_total);
+    printf("\n");
+
+    printf("--- request bits causing gating failure ---\n");
+    print(@fail_bit_irq_pending);
+    print(@fail_bit_sleep);
+    print(@fail_bit_unhalt);
+    print(@fail_bit_timer);
+    print(@fail_bit_tlb);
+    print(@fail_bit_mmu);
+    print(@fail_bit_reset);
+    printf("\n");
+
+    printf("--- REQ CHANGED ---\n");
+    print(@b_req_changed);
+    printf("\n");
+
+    printf("============================================================\n");
+    printf(" GAP analysis (vmexit -> vmentry)\n");
+    printf("============================================================\n");
+    printf("\n");
+
+    printf("--- ABNORMAL gap count per tid ---\n");
+    print(@abn_count);
+    printf("\n");
+
+    printf("--- ABNORMAL gap histogram (us) per tid ---\n");
+    print(@abn_gap_us);
+    printf("\n");
+
+    printf("--- ABNORMAL on_cpu_while histogram (us) per tid ---\n");
+    print(@abn_on_us);
+    printf("\n");
+
+    printf("--- ABNORMAL off_cpu histogram (us) per tid ---\n");
+    print(@abn_off_us);
+    printf("\n");
+
+    printf("--- ABNORMAL switches per gap per tid ---\n");
+    print(@abn_sw);
+    printf("\n");
+
+    printf("--- LOAD per tid ---\n");
+    print(@load_total);
+    printf("\n");
+
+    printf("--- PUT per tid ---\n");
+    print(@put_total);
+    printf("\n");
+
+    printf("--- WFI block count per tid ---\n");
+    print(@block_total);
+    printf("\n");
+
+    printf("--- WFI block duration histogram per tid (ns) ---\n");
+    print(@block_dur_ns);
+    printf("\n");
+
+    clear(@a_total);
+    clear(@b_exit_sync);
+    clear(@b_gating_fail);
+    clear(@b_req_changed);
+    clear(@gfail_print_count);
+    clear(@c_total);
+    clear(@d_total);
+    clear(@load_total);
+    clear(@put_total);
+    clear(@block_total);
+    clear(@abn_count);
+    clear(@abn_gap_us);
+    clear(@abn_on_us);
+    clear(@abn_off_us);
+    clear(@abn_sw);
+    clear(@block_dur_ns);
+    clear(@run_enter);
+    clear(@fail_bit_irq_pending);
+    clear(@fail_bit_sleep);
+    clear(@fail_bit_unhalt);
+    clear(@fail_bit_timer);
+    clear(@fail_bit_tlb);
+    clear(@fail_bit_mmu);
+    clear(@fail_bit_reset);
+    clear(@target);
+    clear(@gfail_last_print);
+    clear(@reqchg_last_print);
+    clear(@trap_last_print);
+    clear(@flush_req);
+    clear(@entered_guest);
+    clear(@exit_ts);
+    clear(@exit_ret);
+    clear(@exit_esr);
+    clear(@exit_pc);
+    clear(@gap_off);
+    clear(@gap_on);
+    clear(@gap_sw);
+    clear(@sw_out_ts);
+    clear(@on_cpu_start);
+    clear(@block_start);
+    clear(@base_ns);
+    clear(@base_epoch_ns);
+    clear(@gap_th_ns);
+    clear(@abn_gap_total);
+    clear(@gfail_total);
+    clear(@sample_iv);
+    clear(@tick);
+}
